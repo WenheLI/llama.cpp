@@ -253,3 +253,42 @@ def test_router_reload_models():
         assert "model-reload-c" in ids, "newly added model should appear"
     finally:
         os.remove(preset_path)
+
+
+def _get_model_host(model_id: str) -> str | None:
+    res = server.make_request("GET", "/models")
+    assert res.status_code == 200
+    for item in res.body.get("data", []):
+        if item.get("id") == model_id:
+            args = item["status"].get("args", [])
+            if "--host" in args:
+                return args[args.index("--host") + 1]
+            return None
+    raise AssertionError(f"Model {model_id} not found in /models response")
+
+
+def test_router_custom_host():
+    """The `host` field in a preset sets the bind address passed to the model instance,
+    while a model without it defaults to loopback."""
+    global server
+
+    preset_path = os.path.join(TMP_DIR, "test_host.ini")
+    with open(preset_path, "w") as f:
+        f.write(
+            "[model-default-host]\n"
+            "hf-repo = ggml-org/test-model-stories260K\n"
+            "\n"
+            "[model-custom-host]\n"
+            "hf-repo = ggml-org/test-model-stories260K-infill\n"
+            "host = 0.0.0.0\n"
+        )
+
+    server.models_preset = preset_path
+    server.no_models_autoload = True
+    server.start()
+
+    try:
+        assert _get_model_host("model-custom-host") == "0.0.0.0"
+        assert _get_model_host("model-default-host") == "127.0.0.1"
+    finally:
+        os.remove(preset_path)

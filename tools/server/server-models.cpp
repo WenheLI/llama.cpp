@@ -47,9 +47,21 @@ extern char **environ;
 #define CMD_CHILD_TO_ROUTER_SLEEP "cmd_child_to_router:sleep"
 #define CMD_CHILD_TO_ROUTER_INFO  "cmd_child_to_router:info:" // followed by json string
 
-// address for child process, this is needed because router may run on 0.0.0.0
+// default bind/connect address for child process, this is needed because router may run on 0.0.0.0
 // ref: https://github.com/ggml-org/llama.cpp/issues/17862
 #define CHILD_ADDR "127.0.0.1"
+
+// the address the router uses to reach a child instance
+// when the child binds to a wildcard address, connect to it via loopback
+static std::string child_connect_addr(const std::string & bind_host) {
+    if (bind_host.empty() || bind_host == "0.0.0.0") {
+        return CHILD_ADDR;
+    }
+    if (bind_host == "::") {
+        return "::1";
+    }
+    return bind_host;
+}
 
 static std::filesystem::path get_server_exec_path() {
 #if defined(_WIN32)
@@ -154,7 +166,12 @@ static std::vector<std::string> get_environment() {
 void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
     // update params
     unset_reserved_args(preset, false);
-    preset.set_option(ctx_preset, "LLAMA_ARG_HOST",  CHILD_ADDR);
+    // host defaults to loopback, but can be overridden via the preset (e.g. models.ini)
+    std::string host;
+    if (!preset.get_option("LLAMA_ARG_HOST", host) || host.empty()) {
+        host = CHILD_ADDR;
+    }
+    preset.set_option(ctx_preset, "LLAMA_ARG_HOST",  host);
     preset.set_option(ctx_preset, "LLAMA_ARG_PORT",  std::to_string(port));
     preset.set_option(ctx_preset, "LLAMA_ARG_ALIAS", name);
     // TODO: maybe validate preset before rendering ?
@@ -208,6 +225,9 @@ server_models::server_models(
               base_preset(ctx_preset.load_from_args(argc, argv)) {
     // clean up base preset
     unset_reserved_args(base_preset, true);
+    // children default to loopback; the router's own --host must not propagate to them
+    // ref: https://github.com/ggml-org/llama.cpp/issues/17862
+    base_preset.unset_option("LLAMA_ARG_HOST");
     // set binary path
     try {
         bin_path = get_server_exec_path().string();
@@ -360,6 +380,14 @@ void server_models::load_models() {
         p.unset_option("LLAMA_ARG_ALIAS");
         return p.options;
     };
+    // host is user-configurable; compare its effective value (default: loopback) separately
+    auto effective_host = [](const common_preset & p) {
+        std::string host;
+        if (!p.get_option("LLAMA_ARG_HOST", host) || host.empty()) {
+            return std::string(CHILD_ADDR);
+        }
+        return host;
+    };
 
     // Phase 2: acquire the lock once for all mapping mutations.
     // We temporarily release it only when calling functions that acquire it internally
@@ -420,7 +448,8 @@ void server_models::load_models() {
             auto it = final_presets.find(name);
             if (it == final_presets.end()) {
                 to_unload.push_back(name); // removed from source
-            } else if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second)) {
+            } else if (preset_options_for_compare(inst.meta.preset) != preset_options_for_compare(it->second)
+                    || effective_host(inst.meta.preset) != effective_host(it->second)) {
                 to_unload.push_back(name); // preset changed
             }
         }
@@ -1042,10 +1071,14 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
     if (!req.query_string.empty()) {
         proxy_path += '?' + req.query_string;
     }
+    std::string child_host;
+    if (!meta->preset.get_option("LLAMA_ARG_HOST", child_host) || child_host.empty()) {
+        child_host = CHILD_ADDR;
+    }
     auto proxy = std::make_unique<server_http_proxy>(
             method,
             "http",
-            CHILD_ADDR,
+            child_connect_addr(child_host),
             meta->port,
             proxy_path,
             req.headers,
